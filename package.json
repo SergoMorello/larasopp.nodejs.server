@@ -26,7 +26,9 @@
   ],
   "preferGlobal": true,
   "main": "dist/index.js",
-  "bin": "bin/main.js",
+  "bin": {
+    "larasopp-server": "bin/main.js"
+  },
   "scripts": {
     "build": "tsc",
     "start": "tsc && node .",
