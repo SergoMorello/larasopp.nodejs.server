@@ -2,9 +2,8 @@ import Config from "./Config";
 import Log from "./Log";
 
 abstract class Core {
-	protected config = new Config();
-	protected log = new Log(this.config);
-
+	protected config = Config.get();
+	protected log = Log.get(this.config);
 }
 
 export default Core;

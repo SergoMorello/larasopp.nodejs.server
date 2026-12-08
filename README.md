@@ -91,6 +91,9 @@ Create a `larasopp-server.json` file in the project root or in the directory fro
 | `debug` | boolean | No | Enable debug mode (default: `false`) |
 | `log` | boolean | No | Enable file logging (default: `false`) |
 | `logPath` | string | No | Path to log directory (default: `./`) |
+| `heartbeat` | number | No | Interval in ms to ping clients and drop dead connections, `0` disables it (default: `30000`) |
+| `authTimeout` | number | No | Time in ms a new socket has to send its token before it is closed (default: `10000`) |
+| `reauth` | number | No | Interval in ms to check again every user and its private and presence channels, `0` disables it (default: `300000`) |
 | `ssl` | object | No | SSL/TLS configuration for secure connections |
 
 ### SSL/TLS Configuration
@@ -150,6 +153,69 @@ npm run build
 npm start
 ```
 
+## Protocol
+
+### Connecting
+
+The client opens `ws(s)://host:port` and sends its token in the **first message**: `{"token": "..."}`.
+The token is never put in the URL, which ends up in proxy and access logs; a URL with `token=` is refused.
+The server asks Laravel who the user is (`POST /broadcasting/connect` with `Authorization: Bearer <token>`) and
+answers `{"socket_id": "..."}`. A socket that sends no token within `authTimeout` is closed (code 1008).
+A later `{"token": "..."}` identifies the socket again: if the user changed, it leaves its channels and gets a new
+`socket_id`.
+
+Laravel connects with its key in the `X-Larasopp-Key` header, not in the URL.
+
+### Channel types
+
+The type is part of the channel name, as with Pusher and Laravel Echo:
+
+| Name | Subscribing | Members |
+|------|-------------|---------|
+| `chat` | any identified socket | — |
+| `private-chat` | allowed by Laravel (`POST /broadcasting/auth`) when subscribing | — |
+| `presence-chat` | allowed by Laravel when subscribing | `__HERE`, `__JOIN`, `__LEAVE` |
+
+The type does not depend on what Laravel broadcast before: a private channel is private from the first subscriber,
+and stays so after a restart. Presence members carry what the channel callback returned (`channel_data.user_info`),
+never the user model from `/broadcasting/connect`. A user is one member however many sockets it has.
+
+### Events from clients
+
+A client can send events to the channels it is subscribed to. Events delivered to other clients (`public`,
+`protected`) must start with `client-`; any other name belongs to Laravel and is dropped with an error, so a
+client cannot fake an event of the backend. Events for Laravel only (`private`) may have any name except the
+reserved `__…`.
+
+### Access checks
+
+Access is not granted forever. Every `reauth` ms, and when a socket sends a new token, the server asks Laravel
+again about the user and each of its private and presence channels:
+
+- the token is refused (401/403) → the socket is closed;
+- a channel is refused → the socket leaves it and gets `{"type": "error", "channel": "...", "message": "access revoked"}`;
+- Laravel does not answer or fails (5xx) → nothing changes, so an outage of the app does not drop everybody.
+
+### Errors
+
+Errors are sent as `{"type": "error", "message": "..."}`, with `channel` when they concern one:
+`subscription denied`, `subscription failed, try again`, `access revoked`, `not subscribed`, a dropped event.
+
+### Migrating from 0.x
+
+All three packages share the version: larasopp-server 2.x works with the client `larasopp` 2.x and `larasopp/larasopp` 2.x. Older clients send the token in the URL and are refused.
+Events from `larasopp/larasopp` 1.x (bare name and `type`) are still delivered, to the prefixed channel.
+See the client's README for the changes in the application.
+
+## Testing
+
+```bash
+npm test
+```
+
+The tests start a real server on a free port with a fake Laravel (`tests/helpers.ts`) and speak the protocol over
+raw sockets: connecting, channel authorization, presence, client events, Laravel's events and the access checks.
+
 ## Architecture
 
 The server is built on the following components:
@@ -163,7 +229,7 @@ The server is built on the following components:
 
 ## Security
 
-- Use a strong secret key (`key`) to protect the control channel
+- Use a strong secret key (`key`) to protect the control channel: with an empty key Laravel cannot connect at all
 - Enable SSL/TLS for production environments
 - Configure proper CORS policies in your Laravel application
 - Regularly update dependencies

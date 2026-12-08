@@ -1,5 +1,6 @@
 import axios from "axios";
 import Core from "./Core";
+import type { THttpResult } from "./types";
 
 type THttpRequestData = {
 	socket_id?: string;
@@ -15,25 +16,36 @@ class Http extends Core {
 		this.socketId = socketId;
 	}
 
-	public async request(path: string, data: THttpRequestData) {
+	/**
+	 * Redirects are not followed and only a JSON object counts as an answer: a guest redirected to the login page
+	 * would otherwise come back as HTML and pass for an authenticated user.
+	 */
+	public async request(path: string, data: THttpRequestData): Promise<THttpResult> {
 		data['socket_id'] = this.socketId;
-		this.log.debug('HTTP request');
-		this.log.debug('HTTP path: ' + path);
-		this.log.debug('HTTP data: ' + JSON.stringify(data));
+		this.log.debug(`HTTP request: ${path} ${JSON.stringify(data)}`);
 		try {
-			const result = await axios.post(`${this.config.appHost}/broadcasting/${path}`, data ,{
+			const result = await axios.post(`${this.config.appHost}/broadcasting/${path}`, data, {
+				maxRedirects: 0,
+				timeout: 10000,
+				validateStatus: () => true,
 				headers: {
 					'Content-Type': 'application/json',
+					'Accept': 'application/json',
 					'X-Socket-ID': this.socketId,
 					'Controll-Key': this.config.key,
-					'Authorization': `Bearer ${this.token}`
+					...(this.token ? { 'Authorization': `Bearer ${this.token}` } : {})
 				}
 			});
-			
-			this.log.debug(`HTTP response: ${JSON.stringify(result.data)}`);
-			return result.data;
+
+			this.log.debug(`HTTP response: ${path} ${result.status} ${JSON.stringify(result.data)}`);
+			if (result.status === 401 || result.status === 403) return { status: 'denied' };
+			if (result.status >= 300 && result.status < 400) return { status: 'denied' };
+			if (result.status < 200 || result.status >= 300) return { status: 'error' };
+			if (typeof result.data !== 'object' || result.data === null) return { status: 'denied' };
+			return { status: 'ok', data: result.data };
 		}catch(e) {
-			this.log.debug(`HTTP error: ${JSON.stringify(e)}`);
+			this.log.debug(`HTTP error: ${path} ${e instanceof Error ? e.message : String(e)}`);
+			return { status: 'error' };
 		}
 	}
 
@@ -46,15 +58,14 @@ class Http extends Core {
 	}
 
 	public async userAuth() {
-		try {
-			return (await this.request('connect', {}));
-		}catch(e){}
+		return await this.request('connect', {});
 	}
 
 	public async auth(channel: string) {
-		return (await this.request('auth', {
+		return await this.request('auth', {
+			channel_name: channel,
 			channel
-		}));
+		});
 	}
 
 	public setToken(token: string) {
