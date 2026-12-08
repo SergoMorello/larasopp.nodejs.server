@@ -23,18 +23,18 @@ afterAll(async () => {
 
 it('takes a revoked channel away, but keeps everyone while Laravel is down', async () => {
 	const ann = await TestSocket.connect(port, 'token-ann');
-	await ann.subscribe('private-orders.1');
+	await ann.subscribe('orders.1', 'private');
 
 	laravel.down = true;
 	await sleep(400);
 	expect(ann.errors()).toHaveLength(0);
 
 	laravel.down = false;
-	laravel.revoked.add('1:private-orders.1');
-	expect(await ann.waitFor((m) => m.type === 'error')).toEqual({ type: 'error', channel: 'private-orders.1', message: 'access revoked' });
+	laravel.revoked.add('1:private:orders.1');
+	expect(await ann.waitFor((m) => m.type === 'error')).toEqual({ type: 'error', channel: 'orders.1', access: 'private', message: 'access revoked' });
 
-	await broadcast(port, { channel: 'private-orders.1', event: 'E', message: {} });
-	expect(ann.events('private-orders.1', 'E')).toHaveLength(0);
+	await broadcast(port, { channel: 'orders.1', access: 'private', event: 'E', message: {} });
+	expect(ann.events('orders.1', 'E', 'private')).toHaveLength(0);
 	ann.close();
 });
 

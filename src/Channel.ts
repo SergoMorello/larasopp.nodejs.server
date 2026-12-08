@@ -1,6 +1,6 @@
 import Client from "./Client";
 import Core from "./Core";
-import type { TChannelAccess, TChannelKind, TMember } from "./types";
+import type { TChannelAccess, TMember, TPermission } from "./types";
 
 type TPresenceMember = {
 	info: TMember;
@@ -12,28 +12,29 @@ export const CLIENT_EVENT_PREFIX = 'client-';
 
 class Channel extends Core {
 	public readonly name: string;
-	public readonly kind: TChannelKind;
+	public readonly access: TChannelAccess;
+	/** Identifies the channel: the same name with another access modifier is another channel. */
+	public readonly key: string;
 	private clients: Set<Client>;
 	private members = new Map<string, TPresenceMember>();
 	private memberOf = new Map<Client, string>();
 	/** Subscriptions waiting for Laravel to authorize them: the channel must not be dropped meanwhile. */
 	private pending = 0;
 
-	public static kindOf(name: string): TChannelKind {
-		if (name.startsWith('presence-')) return 'presence';
-		if (name.startsWith('private-')) return 'private';
-		return 'public';
+	public static key(name: string, access: TChannelAccess) {
+		return `${access}:${name}`;
 	}
 
-	constructor(name: string) {
+	constructor(name: string, access: TChannelAccess) {
 		super();
 		this.name = name;
-		this.kind = Channel.kindOf(name);
+		this.access = access;
+		this.key = Channel.key(name, access);
 		this.clients = new Set();
 	}
 
 	public get isGuarded() {
-		return this.kind !== 'public';
+		return this.access !== 'public';
 	}
 
 	public get isEmpty() {
@@ -56,12 +57,12 @@ class Channel extends Core {
 			++this.pending;
 			let result;
 			try {
-				result = await client.authChannel(this.name);
+				result = await client.authChannel(this.name, this.access);
 			}finally{
 				--this.pending;
 			}
 			if (result.status !== 'ok') {
-				client.error(result.status === 'denied' ? 'subscription denied' : 'subscription failed, try again', this.name);
+				client.error(result.status === 'denied' ? 'subscription denied' : 'subscription failed, try again', this);
 				return;
 			}
 			if (this.hasClient(client) || !client.isOpen) return;
@@ -69,25 +70,25 @@ class Channel extends Core {
 		}
 
 		this.clients.add(client);
-		client.channels.add(this.name);
-		if (this.kind === 'presence' && member) this.join(client, member);
-		this.log.debug(`client subscribe: ${client.socketId} ${this.name}`);
+		client.channels.add(this.key);
+		if (this.access === 'presence' && member) this.join(client, member);
+		this.log.debug(`client subscribe: ${client.socketId} ${this.key}`);
 	}
 
 	public unsubscribe(client: Client) {
 		if (!this.clients.delete(client)) return;
-		client.channels.delete(this.name);
-		if (this.kind === 'presence') this.leave(client);
-		this.log.debug(`client unsubscribe: ${client.socketId} ${this.name}`);
+		client.channels.delete(this.key);
+		if (this.access === 'presence') this.leave(client);
+		this.log.debug(`client unsubscribe: ${client.socketId} ${this.key}`);
 	}
 
 	/** Checks the access again: a socket whose access was revoked leaves the channel. Laravel unreachable changes nothing. */
 	public async revalidate(client: Client) {
 		if (!this.isGuarded || !this.hasClient(client)) return;
-		const result = await client.authChannel(this.name);
+		const result = await client.authChannel(this.name, this.access);
 		if (result.status === 'denied' && this.hasClient(client)) {
 			this.unsubscribe(client);
-			client.error('access revoked', this.name);
+			client.error('access revoked', this);
 		}
 	}
 
@@ -100,7 +101,7 @@ class Channel extends Core {
 		this.memberOf.set(client, id);
 
 		const here = [...this.members.entries()].filter(([memberId]) => memberId !== id).map(([, item]) => item.info);
-		client.event(this.name, '__HERE', here);
+		client.event(this, '__HERE', here);
 
 		const existing = this.members.get(id);
 		if (existing) {
@@ -110,7 +111,7 @@ class Channel extends Core {
 		}
 		this.members.set(id, { info: member, sockets: new Set([client]) });
 		this.clients.forEach((other) => {
-			if (this.memberOf.get(other) !== id) other.event(this.name, '__JOIN', member);
+			if (this.memberOf.get(other) !== id) other.event(this, '__JOIN', member);
 		});
 	}
 
@@ -123,11 +124,12 @@ class Channel extends Core {
 		member.sockets.delete(client);
 		if (member.sockets.size) return;
 		this.members.delete(id);
-		this.clients.forEach((other) => other.event(this.name, '__LEAVE', member.info));
+		this.clients.forEach((other) => other.event(this, '__LEAVE', member.info));
 	}
 
 	/** An event from Laravel. */
-	public broadcast(payload: string, exceptSocketId?: string) {
+	public broadcast(event: string, message: unknown, exceptSocketId?: string) {
+		const payload = JSON.stringify({ channel: this.name, access: this.access, event, message });
 		this.clients.forEach((client) => {
 			if (exceptSocketId && client.socketId === exceptSocketId) return;
 			client.send(payload);
@@ -135,32 +137,32 @@ class Channel extends Core {
 	}
 
 	/** An event from a client. */
-	public message(event: string, message: unknown, access: TChannelAccess, client: Client) {
+	public message(event: string, message: unknown, permission: TPermission, client: Client) {
 		if (!this.hasClient(client)) {
-			client.error('not subscribed', this.name);
+			client.error('not subscribed', this);
 			return;
 		}
 		if (typeof event !== 'string' || event.startsWith('__')) {
-			client.error(`event "${event}" is reserved`, this.name);
+			client.error(`event "${event}" is reserved`, this);
 			return;
 		}
 
-		if (access === 'private') {
-			client.notifyServer(this.name, event, message);
+		if (permission === 'private') {
+			client.notifyServer(this, event, message);
 			return;
 		}
 
 		if (!event.startsWith(CLIENT_EVENT_PREFIX)) {
-			client.error(`events sent to other clients must start with "${CLIENT_EVENT_PREFIX}": "${event}"`, this.name);
+			client.error(`events sent to other clients must start with "${CLIENT_EVENT_PREFIX}": "${event}"`, this);
 			return;
 		}
 
 		this.clients.forEach((other) => {
-			if (other !== client) other.event(this.name, event, message);
+			if (other !== client) other.event(this, event, message);
 		});
-		if (access === 'public') {
-			client.event(this.name, event, message);
-			client.notifyServer(this.name, event, message);
+		if (permission === 'public') {
+			client.event(this, event, message);
+			client.notifyServer(this, event, message);
 		}
 	}
 };

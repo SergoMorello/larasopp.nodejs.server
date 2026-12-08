@@ -1,6 +1,6 @@
 import axios from "axios";
 import Core from "./Core";
-import type { THttpResult } from "./types";
+import type { TChannelAccess, THttpResult } from "./types";
 
 type THttpRequestData = {
 	socket_id?: string;
@@ -49,9 +49,10 @@ class Http extends Core {
 		}
 	}
 
-	public async trigger(channel: string, event: string, message: unknown) {
+	public async trigger(channel: string, access: TChannelAccess, event: string, message: unknown) {
 		return await this.request('trigger', {
 			channel,
+			access,
 			event,
 			message
 		});
@@ -61,10 +62,10 @@ class Http extends Core {
 		return await this.request('connect', {});
 	}
 
-	public async auth(channel: string) {
+	public async auth(channel: string, access: TChannelAccess) {
 		return await this.request('auth', {
-			channel_name: channel,
-			channel
+			channel,
+			access
 		});
 	}
 

@@ -1,62 +1,67 @@
 import WebSocket, { WebSocketServer } from "ws";
+import Http, { type IncomingMessage, type ServerResponse } from "http";
 import Https from "https";
 import FS from "fs";
-import { timingSafeEqual } from "crypto";
-import type { IncomingMessage } from "http";
 import Core from "./Core";
 import Client from "./Client";
 import channels from "./Channels";
+import RedisSubscriber from "./RedisSubscriber";
+import SocketListener from "./SocketListener";
+import { KEY_HEADER, dispatchCommand, keyMatches } from "./Commands";
+import { parseAccess } from "./types";
 
-/** Header Laravel sends its key in: it is not put in the URL, which ends up in proxy logs. */
-export const KEY_HEADER = 'x-larasopp-key';
+export { KEY_HEADER };
+
+/** Path Laravel POSTs its events to with the "http" transport. */
+export const EVENTS_PATH = '/events';
+/** Largest body accepted on EVENTS_PATH. */
+const MAX_BODY = 10 * 1024 * 1024;
 
 class Server extends Core {
 	private wss: WebSocketServer;
-	private httpsServer?: Https.Server;
+	private httpServer: Http.Server | Https.Server;
 	private alive = new WeakSet<WebSocket>();
 	private clients = new Set<Client>();
-	/** Resolves once the server accepts connections. */
+	private redis?: RedisSubscriber;
+	private socket?: SocketListener;
+	/** Resolves once the server accepts connections and, with "redis" or "socket" set, listens to them too. */
 	public readonly listening: Promise<void>;
 	private resolveListening!: () => void;
 
 	constructor() {
 		super();
-		this.listening = new Promise((resolve) => this.resolveListening = resolve);
+		const wsListening = new Promise<void>((resolve) => this.resolveListening = resolve);
 
-		if (this.config.ssl) {
-			const server = Https.createServer({
+		if (this.config.redis) {
+			this.redis = new RedisSubscriber(this.config.redis, (message) => this.handleCommand(message));
+		}
+		if (this.config.socket) {
+			this.socket = new SocketListener(this.config.socket);
+		}
+		this.listening = Promise.all([wsListening, this.redis?.subscribed, this.socket?.listening]).then(() => undefined);
+
+		// One HTTP(S) server for the sockets (upgrade) and for Laravel's POST /events.
+		this.httpServer = this.config.ssl
+			? Https.createServer({
 				cert: this.config.ssl.cert ? FS.readFileSync(this.config.ssl.cert) : undefined,
 				key: this.config.ssl.key ? FS.readFileSync(this.config.ssl.key) : undefined,
 				ca: this.config.ssl.ca ? FS.readFileSync(this.config.ssl.ca) : undefined
-			});
-
-			this.wss = new WebSocketServer({
-				server
-			});
-
-			this.httpsServer = server;
-			server.on('error', (e) => this.fatal(e));
-			server.listen(this.config.port, this.config.host, () => {
-				this.log.info('listening...');
-				this.resolveListening();
-			});
-		}else{
-			this.wss = new WebSocketServer({
-				port: this.config.port,
-				host: this.config.host
-			});
-			this.wss.on('listening', () => {
-				this.log.info('listening...');
-				this.resolveListening();
-			});
-		}
+			})
+			: Http.createServer();
+		this.httpServer.on('request', (req, res) => this.handleHttpRequest(req, res));
+		this.httpServer.on('error', (e) => this.fatal(e));
+		this.wss = new WebSocketServer({ server: this.httpServer });
+		this.httpServer.listen(this.config.port, this.config.host, () => {
+			this.log.info('listening...');
+			this.resolveListening();
+		});
 
 		this.run();
 	}
 
 	/** The port actually listened on: the configured one, or the one the system chose for port 0. */
 	public get port(): number {
-		const address = (this.httpsServer ?? this.wss).address();
+		const address = this.httpServer.address();
 		return typeof address === 'object' && address ? address.port : this.config.port;
 	}
 
@@ -64,7 +69,10 @@ class Server extends Core {
 	public async close(): Promise<void> {
 		this.wss.clients.forEach((ws) => ws.terminate());
 		await new Promise<void>((resolve) => this.wss.close(() => resolve()));
-		if (this.httpsServer) await new Promise<void>((resolve) => this.httpsServer!.close(() => resolve()));
+		this.httpServer.closeAllConnections?.();
+		await new Promise<void>((resolve) => this.httpServer.close(() => resolve()));
+		await this.redis?.close();
+		await this.socket?.close();
 	}
 
 	private fatal(e: Error) {
@@ -78,6 +86,8 @@ class Server extends Core {
 		this.log.info(`Host: ${(this.config.host ?? '0.0.0.0')}`);
 		this.log.info(`Port: ${this.config.port}`);
 		this.log.info(`Api Host: ${this.config.appHost}`);
+		this.log.info(`Redis: ${this.redis ? `${this.redis.mode} "${this.redis.channel}"` : false}`);
+		this.log.info(`Socket: ${this.socket ? this.socket.address : false}`);
 
 		this.wss.on('error', (e) => this.fatal(e));
 
@@ -152,45 +162,73 @@ class Server extends Core {
 		await channels.revalidate(client);
 	}
 
-	private keyMatches(key: string) {
-		if (!this.config.key) return false;
-		const expected = Buffer.from(this.config.key);
-		const given = Buffer.from(key);
-		return expected.length === given.length && timingSafeEqual(expected, given);
+	/**
+	 * Laravel's "http" transport: POST /events with the key in X-Larasopp-Key and the events as JSON.
+	 * Anything else that is not a WebSocket upgrade gets 426, as the ws library answers on its own.
+	 */
+	private handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
+		const reply = (status: number, data: object) => {
+			res.writeHead(status, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify(data));
+		};
+
+		const path = (req.url ?? '').split('?')[0];
+		if (path !== EVENTS_PATH) {
+			res.writeHead(426, { 'Content-Type': 'text/plain' });
+			res.end('Upgrade Required');
+			return;
+		}
+		if (req.method !== 'POST') return reply(405, { ok: false, error: 'POST only' });
+		if (!keyMatches(this.config.key, req.headers[KEY_HEADER])) {
+			this.log.warn('events request with a wrong key');
+			return reply(401, { ok: false, error: 'wrong key' });
+		}
+
+		const chunks: Buffer[] = [];
+		let size = 0;
+		req.on('data', (chunk: Buffer) => {
+			size += chunk.length;
+			if (size > MAX_BODY) {
+				reply(413, { ok: false, error: 'too large' });
+				req.destroy();
+				return;
+			}
+			chunks.push(chunk);
+		});
+		req.on('end', () => {
+			if (res.headersSent) return;
+			const body = Buffer.concat(chunks).toString();
+			this.log.debug(`command message: ${body}`);
+			let data: unknown;
+			try {
+				data = JSON.parse(body);
+			}catch(e){
+				return reply(400, { ok: false, error: 'invalid JSON' });
+			}
+			dispatchCommand(data);
+			reply(200, { ok: true });
+		});
 	}
 
 	private connectControll(ws: WebSocket, key: string) {
-		if (!this.keyMatches(key)) {
+		if (!keyMatches(this.config.key, key)) {
 			this.log.warn('control connection with a wrong key');
 			ws.close(1008, 'wrong key');
 			return;
 		}
 		this.log.debug('control connection');
 
-		ws.on('message', (val) => {
-			try {
-				const message = val.toString();
-				this.log.debug(`command message: ${message}`);
-				const data = JSON.parse(message);
-				if (typeof data.channel !== 'string' || !data.channel || !data.event || !('message' in data)) return;
+		ws.on('message', (val) => this.handleCommand(val.toString()));
+	}
 
-				// larasopp/larasopp 1.x sent the name without its prefix and the type apart.
-				let name: string = data.channel;
-				if ((data.type === 'private' || data.type === 'presence') && !name.startsWith(`${data.type}-`)) {
-					name = `${data.type}-${name}`;
-				}
-
-				const channel = channels.findChannel(name);
-				if (!channel) return;
-				channel.broadcast(JSON.stringify({
-					channel: name,
-					event: data.event,
-					message: data.message
-				}), data.socket);
-			}catch(e){
-				this.log.error(String(e));
-			}
-		});
+	/** Events from Laravel over a control connection or Redis. */
+	private handleCommand(message: string) {
+		try {
+			this.log.debug(`command message: ${message}`);
+			dispatchCommand(JSON.parse(message));
+		}catch(e){
+			this.log.error(String(e));
+		}
 	}
 
 	/**
@@ -239,27 +277,40 @@ class Server extends Core {
 				return;
 			}
 
-			if (data.me === true) client.event('__SYSTEM', 'user', client.getUser());
+			if (data.me === true) client.system('user', client.getUser());
 
 			if (data.me === 'refresh') {
 				await client.authenticate();
-				client.event('__SYSTEM', 'user-refresh', client.getUser());
+				client.system('user-refresh', client.getUser());
+			}
+
+			// The access modifier comes apart from the name, "public" when absent.
+			const access = parseAccess(data.access);
+			const name = data.subscribe ?? data.unsubscribe ?? data.channel;
+			if (!access) {
+				if (typeof name === 'string') client.error(`unknown access "${data.access}", use public, private or presence`, { name, access: data.access });
+				return;
 			}
 
 			if (typeof data.subscribe === 'string' && data.subscribe) {
-				await channels.subscribe(data.subscribe, client);
+				await channels.subscribe(data.subscribe, access, client);
 			}
 
 			if (typeof data.unsubscribe === 'string' && data.unsubscribe) {
-				channels.unsubscribe(data.unsubscribe, client);
+				channels.unsubscribe(data.unsubscribe, access, client);
 			}
 
-			if (typeof data.channel === 'string' && data.event && 'message' in data && data.type) {
-				const channel = channels.findChannel(data.channel);
+			if (typeof data.channel === 'string' && data.event && 'message' in data) {
+				const permission = data.permission ?? 'public';
+				if (!['public', 'protected', 'private'].includes(permission)) {
+					client.error(`unknown permission "${permission}", use public, protected or private`, { name: data.channel, access });
+					return;
+				}
+				const channel = channels.findChannel(data.channel, access);
 				if (channel) {
-					channel.message(data.event, data.message, data.type, client);
+					channel.message(data.event, data.message, permission, client);
 				}else{
-					client.error('not subscribed', data.channel);
+					client.error('not subscribed', { name: data.channel, access });
 				}
 			}
 		}catch(e){

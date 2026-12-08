@@ -1,8 +1,10 @@
 import WebSocket from "ws";
 import Http from "./Http";
 import { randomUUID } from "crypto";
-import type { TMember, TUser } from "./types";
+import type { TChannelAccess, TMember, TUser } from "./types";
 import Core from "./Core";
+
+export type TChannelRef = { name: string; access: TChannelAccess };
 
 export type TChannelAuth =
 	| { status: 'ok'; member?: TMember }
@@ -14,7 +16,7 @@ class Client extends Core {
 	public readonly socketId: string;
 	private http: Http;
 	private user?: TUser;
-	/** Names of the channels the socket is in. */
+	/** Keys (access and name, Channel.key) of the channels the socket is in. */
 	public readonly channels = new Set<string>();
 
 	constructor(ws: WebSocket) {
@@ -51,13 +53,13 @@ class Client extends Core {
 	}
 
 	/** Asks Laravel whether the user may listen to a private or presence channel. */
-	public async authChannel(channel: string): Promise<TChannelAuth> {
-		const result = await this.http.auth(channel);
+	public async authChannel(channel: string, access: TChannelAccess): Promise<TChannelAuth> {
+		const result = await this.http.auth(channel, access);
 		if (result.status !== 'ok') return result;
 		if (result.data.success === false) return { status: 'denied' };
 
 		const channelData = result.data.channel_data as { user_id?: string | number; user_info?: Record<string, unknown> } | undefined;
-		if (!channel.startsWith('presence-')) return { status: 'ok' };
+		if (access !== 'presence') return { status: 'ok' };
 
 		const id = channelData?.user_info?.id ?? channelData?.user_id;
 		if (id === undefined || id === null) return { status: 'denied' };
@@ -86,25 +88,36 @@ class Client extends Core {
 		}
 	}
 
-	public error(message: string, channel?: string) {
+	/** An error of the socket, or of a channel when given. */
+	public error(message: string, channel?: TChannelRef) {
 		this.send({
 			type: 'error',
-			...(channel ? { channel } : {}),
+			...(channel ? { channel: channel.name, access: channel.access } : {}),
 			message
 		});
 	}
 
-	public event(channel: string, event: string, message: unknown) {
+	public event(channel: TChannelRef, event: string, message: unknown) {
 		this.send({
-			channel,
+			channel: channel.name,
+			access: channel.access,
+			event,
+			message
+		});
+	}
+
+	/** A message of the server itself (the user), on no channel. */
+	public system(event: string, message: unknown) {
+		this.send({
+			channel: '__SYSTEM',
 			event,
 			message
 		});
 	}
 
 	/** Hands a client event to Laravel: LarasoppEvent::listen() receives it. */
-	public notifyServer(channel: string, event: string, message: unknown) {
-		this.http.trigger(channel, event, message);
+	public notifyServer(channel: TChannelRef, event: string, message: unknown) {
+		this.http.trigger(channel.name, channel.access, event, message);
 	}
 }
 

@@ -91,6 +91,14 @@ class Config {
 		return this.config.reauth ?? 300000;
 	}
 
+	public get redis() {
+		return this.config.redis;
+	}
+
+	public get socket() {
+		return this.config.socket;
+	}
+
 	public getConfig(): TConfig {
 		return this.config;
 	}

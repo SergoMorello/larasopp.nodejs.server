@@ -1,5 +1,7 @@
 import http from "http";
-import type { AddressInfo } from "net";
+import net, { type AddressInfo } from "net";
+import { spawn, spawnSync } from "child_process";
+import Redis from "ioredis";
 import WebSocket from "ws";
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -9,8 +11,8 @@ type TUser = { id: number; name: string; email: string };
 /**
  * Stands in for Laravel's /broadcasting/* routes.
  * - connect: the user of the bearer token; an unknown token is redirected to the login page, as a web guard does;
- * - auth: private channels are allowed unless their name contains "forbidden" or the access was revoked,
- *   presence channels answer channel_data;
+ * - auth: private channels are allowed unless their name contains "forbidden" or the access was revoked
+ *   (`revoked` holds "userId:access:name"), presence channels answer channel_data;
  * - trigger: recorded in `triggers`.
  * `down` makes every route answer 500.
  */
@@ -61,12 +63,12 @@ export class FakeLaravel {
 				return json(200, {});
 			}
 			if (path === '/broadcasting/auth') {
-				const channel: string = data.channel_name;
-				if (channel.includes('forbidden') || this.revoked.has(`${user.id}:${channel}`)) return json(403, { message: 'Forbidden' });
-				if (channel.startsWith('presence-')) {
+				const { channel, access } = data as { channel: string; access: string };
+				if (channel.includes('forbidden') || this.revoked.has(`${user.id}:${access}:${channel}`)) return json(403, { message: 'Forbidden' });
+				if (access === 'presence') {
 					return json(200, { success: true, channel_data: { user_id: user.id, user_info: { id: user.id, name: user.name } } });
 				}
-				if (channel.startsWith('private-')) return json(200, { success: true });
+				if (access === 'private') return json(200, { success: true });
 				return json(403, {});
 			}
 			json(404, {});
@@ -112,8 +114,8 @@ export class TestSocket {
 		this.ws.send(JSON.stringify(message));
 	}
 
-	public async subscribe(channel: string) {
-		this.send({ subscribe: channel });
+	public async subscribe(channel: string, access?: string) {
+		this.send({ subscribe: channel, ...(access ? { access } : {}) });
 		await sleep(60);
 	}
 
@@ -127,8 +129,9 @@ export class TestSocket {
 		throw new Error(`no matching message, got: ${JSON.stringify(this.messages)}`);
 	}
 
-	public events(channel: string, event?: string) {
-		return this.messages.filter((m) => m.channel === channel && (!event || m.event === event));
+	/** Events of a channel; of its public one unless access is given. */
+	public events(channel: string, event?: string, access = 'public') {
+		return this.messages.filter((m) => m.type !== 'error' && m.channel === channel && m.access === access && (!event || m.event === event));
 	}
 
 	public errors(channel?: string) {
@@ -152,4 +155,29 @@ export async function broadcast(port: number, message: TMessage, key = 'test-key
 	await sleep(60);
 	control.close();
 	return control.closed;
+}
+
+export const hasRedisServer = spawnSync('redis-server', ['--version']).status === 0;
+
+/** A throwaway redis-server on a free port, without persistence. */
+export async function startRedisServer() {
+	const probe = net.createServer();
+	await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+	const port = (probe.address() as AddressInfo).port;
+	await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+	const process = spawn('redis-server', ['--port', String(port), '--save', '', '--appendonly', 'no'], { stdio: 'ignore' });
+	const client = new Redis({ port, lazyConnect: true, retryStrategy: () => 50 });
+	for (let i = 0; i < 50; i++) {
+		try { await client.connect(); break; } catch { await sleep(50); }
+	}
+	return {
+		port,
+		client,
+		stop: async () => {
+			client.disconnect();
+			process.kill();
+			await new Promise((resolve) => process.once('exit', resolve));
+		},
+	};
 }

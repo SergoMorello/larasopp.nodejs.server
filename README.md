@@ -14,6 +14,7 @@ WebSocket server for Laravel applications, providing real-time communication bet
 - ✅ Channel subscription management
 - ✅ Logging and debugging system
 - ✅ Server management via commands (control channel)
+- ✅ Events from Laravel over HTTP, a Unix/TCP socket or Redis (pub/sub or streams) instead of a WebSocket per event
 - ✅ Presence channels with user data
 - ✅ Automatic connection and disconnection management
 
@@ -95,6 +96,8 @@ Create a `larasopp-server.json` file in the project root or in the directory fro
 | `authTimeout` | number | No | Time in ms a new socket has to send its token before it is closed (default: `10000`) |
 | `reauth` | number | No | Interval in ms to check again every user and its private and presence channels, `0` disables it (default: `300000`) |
 | `ssl` | object | No | SSL/TLS configuration for secure connections |
+| `socket` | object | No | Receive Laravel's events on a Unix socket or TCP port, see below |
+| `redis` | object | No | Receive Laravel's events from Redis, see below |
 
 ### SSL/TLS Configuration
 
@@ -109,6 +112,67 @@ To enable SSL/TLS connections, add the `ssl` section to the configuration:
 	}
 }
 ```
+
+### Events from Laravel
+
+Laravel chooses how it hands its events over with `transport` in `config/broadcasting.php` (see the Laravel
+package). The server accepts all of them at once; `socket` and `redis` only when configured.
+
+| Laravel `transport` | Server side |
+|---|---|
+| `ws` | a WebSocket with the key in `X-Larasopp-Key`, one message per event. Always on |
+| `http` | `POST /events` on the same port, key in `X-Larasopp-Key`, body `{"events":[...]}`; answers `{"ok":true}`, `401` for a wrong key. Always on |
+| `socket` | `"socket"` below |
+| `redis` | `"redis"` below |
+
+An event is `{ "channel", "event", "message", "type"?, "socket"? }` (`socket`: the socket id to leave out, for
+`toOthers()`); `http`, `socket` and `redis` carry several at once as `{ "events": [...] }`.
+
+#### Unix socket or TCP port
+
+```json
+{
+	"socket": {
+		"path": "/run/larasopp/larasopp.sock",
+		"mode": "0660"
+	}
+}
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `path` | string | Unix socket. A socket file left by a server that did not stop cleanly is removed on start |
+| `mode` | string | Permissions of the socket file, octal: PHP-FPM's user must be able to write to it |
+| `host`, `port` | string, number | TCP instead of a Unix socket (default `127.0.0.1:3002`) |
+
+One JSON object per line, `{"key":"...","events":[...]}`, each answered with `{"ok":true}` or
+`{"ok":false,"error":"..."}`. Connections are kept open: PHP reuses them between requests.
+
+#### Redis
+
+```json
+{
+	"redis": {
+		"url": "redis://127.0.0.1:6379/0",
+		"channel": "laravel_database_larasopp",
+		"mode": "pubsub"
+	}
+}
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `url` | string | `redis://[user:password@]host:port/db`; or give `host`, `port`, `username`, `password`, `db` |
+| `channel` | string | The channel (or stream key), **with the prefix Laravel adds**: phpredis and predis put `database.redis.options.prefix` (by default `<app name>_database_`) before it. Default `larasopp` |
+| `mode` | string | `pubsub` (default) or `stream`, as on the Laravel side |
+
+- `pubsub`: events published while the server is disconnected from Redis are lost.
+- `stream`: the server reads the stream from the last entry it saw, so after losing its connection to Redis it
+  delivers what was added meanwhile. It starts at the end of the stream: after a restart there is no socket to
+  deliver older events to. Laravel trims the stream.
+
+Messages on Redis carry no key: whoever can write to this Redis can broadcast, so keep it on a private network.
+Several servers can read the same channel or stream: each one gets every event.
 
 ## Related Packages
 
@@ -166,23 +230,36 @@ A later `{"token": "..."}` identifies the socket again: if the user changed, it 
 
 Laravel connects with its key in the `X-Larasopp-Key` header, not in the URL.
 
-### Channel types
+### Channels and their access modifier
 
-The type is part of the channel name, as with Pusher and Laravel Echo:
+A channel is a name and, apart, an access modifier, `access`:
 
-| Name | Subscribing | Members |
-|------|-------------|---------|
-| `chat` | any identified socket | — |
-| `private-chat` | allowed by Laravel (`POST /broadcasting/auth`) when subscribing | — |
-| `presence-chat` | allowed by Laravel when subscribing | `__HERE`, `__JOIN`, `__LEAVE` |
+| `access` | Subscribing | Members |
+|----------|-------------|---------|
+| `public` (default when absent) | any identified socket | — |
+| `private` | allowed by Laravel (`POST /broadcasting/auth` with `{"channel", "access"}`) when subscribing | — |
+| `presence` | allowed by Laravel when subscribing | `__HERE`, `__JOIN`, `__LEAVE` |
 
-The type does not depend on what Laravel broadcast before: a private channel is private from the first subscriber,
-and stays so after a restart. Presence members carry what the channel callback returned (`channel_data.user_info`),
+The same name with two access modifiers is two channels. A prefix in the name means nothing: `private-chat` is a
+public channel of that name. An unknown `access` is refused with an error.
+
+| Message | Direction |
+|---------|-----------|
+| `{"subscribe": "chat", "access": "private"}` | client → server |
+| `{"unsubscribe": "chat", "access": "private"}` | client → server |
+| `{"channel": "chat", "access": "private", "event": "client-typing", "message": {...}, "permission": "protected"}` | client → server |
+| `{"channel": "chat", "access": "private", "event": "...", "message": {...}}` | server → client |
+| `{"channel": "chat", "access": "private", "event": "...", "message": {...}, "socket": "..."}` | Laravel → server |
+
+The access modifier does not depend on what Laravel broadcast before: a private channel is private from the first
+subscriber, and stays so after a restart. Presence members carry what the channel callback returned (`channel_data.user_info`),
 never the user model from `/broadcasting/connect`. A user is one member however many sockets it has.
 
 ### Events from clients
 
-A client can send events to the channels it is subscribed to. Events delivered to other clients (`public`,
+A client can send events to the channels it is subscribed to; `permission` says who gets them: `public` (everyone
+and Laravel, the default), `protected` (the other subscribers) or `private` (Laravel only, `POST /broadcasting/trigger`
+with `{"channel", "access", "event", "message"}`). Events delivered to other clients (`public`,
 `protected`) must start with `client-`; any other name belongs to Laravel and is dropped with an error, so a
 client cannot fake an event of the backend. Events for Laravel only (`private`) may have any name except the
 reserved `__…`.
@@ -193,18 +270,23 @@ Access is not granted forever. Every `reauth` ms, and when a socket sends a new 
 again about the user and each of its private and presence channels:
 
 - the token is refused (401/403) → the socket is closed;
-- a channel is refused → the socket leaves it and gets `{"type": "error", "channel": "...", "message": "access revoked"}`;
+- a channel is refused → the socket leaves it and gets `{"type": "error", "channel": "...", "access": "...", "message": "access revoked"}`;
 - Laravel does not answer or fails (5xx) → nothing changes, so an outage of the app does not drop everybody.
 
 ### Errors
 
-Errors are sent as `{"type": "error", "message": "..."}`, with `channel` when they concern one:
+Errors are sent as `{"type": "error", "message": "..."}`, with `channel` and `access` when they concern one:
 `subscription denied`, `subscription failed, try again`, `access revoked`, `not subscribed`, a dropped event.
+
+### Migrating from 2.x
+
+The access modifier comes apart from the name (`access`) and the permission of a client event is `permission`
+instead of `type`. Names with a `private-`/`presence-` prefix are not read as such any more: update the three
+packages together.
 
 ### Migrating from 0.x
 
 All three packages share the version: larasopp-server 2.x works with the client `larasopp` 2.x and `larasopp/larasopp` 2.x. Older clients send the token in the URL and are refused.
-Events from `larasopp/larasopp` 1.x (bare name and `type`) are still delivered, to the prefixed channel.
 See the client's README for the changes in the application.
 
 ## Testing
